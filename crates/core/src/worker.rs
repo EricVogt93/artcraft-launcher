@@ -370,14 +370,43 @@ fn execute(
             ))
         }
         Command::Refresh => {
-            manager.discover_products(cancel)?;
-            let discovery_error = manager.state.discovery_error.clone();
-            manager.refresh_all(cancel, &mut changed)?;
-            if let Some(error) = discovery_error {
-                return Err(fail(format!("Product discovery unavailable: {error}")));
+            let mut errors = Vec::new();
+            let discovery_result = manager.discover_products(cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return Err(crate::cancelled("Release check cancelled."));
             }
-            manager.auto_updates(cancel, &mut progress, &mut changed)?;
-            manager.check_launcher_update(false, cancel)?;
+            match discovery_result {
+                Err(error) => errors.push(format!("Product discovery unavailable: {error}")),
+                Ok(()) => {
+                    if let Some(error) = manager.state.discovery_error.clone() {
+                        errors.push(format!("Product discovery unavailable: {error}"));
+                    }
+                }
+            }
+
+            if let Err(error) = manager.refresh_all(cancel, &mut changed) {
+                errors.push(error.to_string());
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(crate::cancelled("Release check cancelled."));
+            }
+
+            if let Err(error) = manager.auto_updates(cancel, &mut progress, &mut changed) {
+                errors.push(error.to_string());
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(crate::cancelled("Release check cancelled."));
+            }
+
+            if let Err(error) = manager.check_launcher_update(false, cancel) {
+                errors.push(format!("Launcher update check failed: {error}"));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(crate::cancelled("Release check cancelled."));
+            }
+            if !errors.is_empty() {
+                return Err(fail(errors.join(" · ")));
+            }
             Ok("Release check complete.".into())
         }
         Command::Repair(id) => {

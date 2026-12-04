@@ -3,7 +3,7 @@ use crate::{
     Settings, Snapshot, State, Version, fail,
     installer::{safe_native_relative, safe_relative},
     model::{STATE_SCHEMA, is_newer, now},
-    persistence::atomic_json,
+    persistence::atomic_write,
     platform::{Native, Platform, package_kind},
     releases::{AssetResolution, Github, Remote, asset_preference_key, resolve_asset},
 };
@@ -16,6 +16,8 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+
+const MAX_LIBRARY_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct TransferMeter {
@@ -107,12 +109,13 @@ impl Manager {
         let mut recovery = None;
         let state = match File::open(&state_path) {
             Ok(file) => {
-                let mut json = String::new();
-                file.take(8 * 1024 * 1024 + 1).read_to_string(&mut json)?;
-                if json.len() > 8 * 1024 * 1024 {
+                let mut json = Vec::new();
+                file.take(MAX_LIBRARY_STATE_BYTES as u64 + 1)
+                    .read_to_end(&mut json)?;
+                if json.len() > MAX_LIBRARY_STATE_BYTES {
                     return Err(fail("The library state is too large."));
                 }
-                match serde_json::from_str::<State>(&json) {
+                match serde_json::from_slice::<State>(&json) {
                     Ok(state) => {
                         if state.schema > STATE_SCHEMA {
                             return Err(fail(
@@ -163,6 +166,7 @@ impl Manager {
             manager.save()?;
         }
         manager.cleanup_staging()?;
+        manager.cleanup_legacy_launcher_downloads();
         manager.reconcile_launcher_update()?;
         if let Some(message) = recovery {
             manager.record(None, "recovery", message, true);
@@ -273,7 +277,32 @@ impl Manager {
         Ok(())
     }
     pub fn save(&self) -> Result<()> {
-        atomic_json(&self.root.join("state.json"), &self.state)
+        let json = serde_json::to_vec(&self.state)?;
+        if json.len() > MAX_LIBRARY_STATE_BYTES {
+            return Err(fail("The library state is too large to save."));
+        }
+        atomic_write(&self.root.join("state.json"), &json)
+    }
+    fn cleanup_legacy_launcher_downloads(&self) {
+        let directory = self.root.join("launcher");
+        if !directory.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .and_then(|name| name.strip_prefix(".update-download-"))
+                .and_then(|name| name.strip_suffix(".part"))
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
     pub fn reconcile_launcher_update(&mut self) -> Result<()> {
         let path = self.root.join("launcher/last-update.json");
@@ -327,10 +356,9 @@ impl Manager {
             return Ok(());
         };
         let versions_canon = fs::canonicalize(&versions_dir)?;
-        let active = crate::self_update::current_executable(&self.root)
-            .ok()
-            .flatten()
-            .and_then(|exe| fs::canonicalize(exe).ok());
+        let active = crate::self_update::current_executable(&self.root)?
+            .map(fs::canonicalize)
+            .transpose()?;
         let prepared = self
             .state
             .launcher_update
@@ -374,9 +402,7 @@ impl Manager {
             .unwrap_or(current)
             .to_string();
         let settings = self.state.settings.clone();
-        let result = if let (Some(feed), Some(key)) =
-            (&settings.update_feed, &settings.update_public_key)
-        {
+        let result = if let Some((feed, key)) = settings.signed_update_feed() {
             crate::self_update::prepare(&self.root, feed, key, settings.channel, &threshold, cancel)
         } else if settings.github_update_feed {
             self.check_launcher_github(settings.channel, &threshold, cancel)
@@ -423,7 +449,7 @@ impl Manager {
         let Some(version) = crate::model::version_number(&release.tag_name) else {
             return Ok(None);
         };
-        if !is_newer(&version.to_string(), threshold) {
+        if !is_newer(&release.tag_name, threshold) {
             return Ok(None);
         }
         let target = crate::self_update::target_id();
@@ -445,12 +471,7 @@ impl Manager {
             .into_bytes();
         let manifest = crate::self_update::parse_manifest(&manifest_bytes)?;
         let manifest_version = crate::model::version_number(&manifest.version);
-        let same_base = manifest_version
-            .as_ref()
-            .zip(Some(&version))
-            .is_some_and(|(a, b)| {
-                a.major == b.major && a.minor == b.minor && a.patch == b.patch && a.pre == b.pre
-            });
+        let same_base = manifest_version.is_some_and(|v| v.cmp_precedence(&version).is_eq());
         if manifest.channel != channel || !same_base {
             return Err(fail(
                 "The release update manifest does not match its release.",
@@ -483,43 +504,32 @@ impl Manager {
                 "The release checksums do not match the update manifest.",
             ));
         }
-        let folder = self.root.join("launcher");
+        let folder = self.root.join("launcher/versions");
         fs::create_dir_all(&folder)?;
-        let part = folder.join(format!(".update-download-{}.part", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let digest =
-                self.remote
-                    .download_launcher_asset(archive, &part, cancel, &mut |_| {})?;
-            if digest != expected {
-                return Err(fail("Launcher archive checksum mismatch."));
-            }
-            crate::self_update::prepare_downloaded(
-                &self.root,
-                &part,
-                &manifest_bytes,
-                channel,
-                threshold,
-                cancel,
-            )
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&part);
+        let download = tempfile::Builder::new()
+            .prefix(".staging-")
+            .tempdir_in(&folder)?;
+        let part = download.path().join("archive");
+        let digest = self
+            .remote
+            .download_launcher_asset(archive, &part, cancel, &mut |_| {})?;
+        if digest != expected {
+            return Err(fail("Launcher archive checksum mismatch."));
         }
-        result
+        crate::self_update::prepare_downloaded(
+            &self.root,
+            &part,
+            &manifest_bytes,
+            channel,
+            threshold,
+            cancel,
+        )
     }
 
     /// Trust anchor for the prepared update: a configured local signing key wins,
     /// otherwise the update came from the official GitHub feed.
     pub fn launcher_update_trust(&self) -> Option<crate::self_update::UpdateTrust> {
-        if let Some(key) = &self.state.settings.update_public_key {
-            return Some(crate::self_update::UpdateTrust::Signed {
-                public_key: key.clone(),
-            });
-        }
-        if self.state.settings.github_update_feed {
-            return Some(crate::self_update::UpdateTrust::Github);
-        }
-        None
+        self.state.settings.launcher_update_trust()
     }
     pub fn snapshot(&self) -> Snapshot {
         let mut executables = BTreeMap::new();
@@ -926,6 +936,12 @@ impl Manager {
                 .autostart(settings.launch_at_login, launcher, &self.root)?;
         }
         let channel_changed = settings.channel != before.settings.channel;
+        let signed_feed = settings.signed_update_feed();
+        let launcher_feed_changed = signed_feed != before.settings.signed_update_feed()
+            || (signed_feed.is_none()
+                && settings.github_update_feed != before.settings.github_update_feed);
+        let discarded_launcher_update = (channel_changed || launcher_feed_changed)
+            && self.state.launcher_update.take().is_some();
         self.state.settings = settings;
         if channel_changed {
             let global_channel = self.state.settings.channel;
@@ -946,32 +962,25 @@ impl Manager {
                 .autostart(before.settings.launch_at_login, launcher, &self.root);
             return Err(e);
         }
+        if discarded_launcher_update {
+            let _ = self.cleanup_launcher_versions();
+        }
         Ok(())
     }
     pub fn set_preferences(&mut self, id: &str, preferences: AppPreferences) -> Result<()> {
         self.product(id)?;
         let before = self.state.clone();
+        let previous = self.preferences(id);
+        let discard_pending = preferences.channel != previous.channel
+            || preferences.pinned_version != previous.pinned_version
+            || (!preferences.auto_update
+                && self.state.pending.get(id).is_some_and(|p| p.automatic));
         self.state.preferences.insert(id.into(), preferences);
         let channel = self.channel(id);
         if let Some(cache) = self.state.releases.get_mut(id) {
             cache.set_channel(channel);
         }
-        let pending = if self.state.preferences[id].channel
-            != before
-                .preferences
-                .get(id)
-                .cloned()
-                .unwrap_or_default()
-                .channel
-            || self.state.preferences[id].pinned_version
-                != before
-                    .preferences
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_default()
-                    .pinned_version
-            || !self.state.preferences[id].auto_update
-        {
+        let pending = if discard_pending {
             self.state.pending.remove(id)
         } else {
             None
@@ -1714,6 +1723,11 @@ impl Manager {
             if !preference.auto_update
                 || preference.pinned_version.is_some()
                 || self.state.pending.contains_key(info)
+                || self
+                    .state
+                    .releases
+                    .get(info)
+                    .is_some_and(|cache| cache.error.is_some())
             {
                 continue;
             }

@@ -2,6 +2,11 @@
 
 This changelog describes the launcher only. Changes to third-party apps are published by their own developers.
 
+## 0.3.1 — 2026-12-04
+
+- Make updater checks stable when releases match the installed version, preserve startup after feed failures, and bound persisted startup state.
+- Refresh updates per app, stage updates until safe activation, and improve network failure diagnostics.
+
 ## 0.3.0 — 2026-11-11
 
 - Update the launcher itself from the official GitHub releases: checksum-verified downloads over HTTPS, enabled by default, with the existing helper, first-frame health check and automatic rollback. A configured local signed feed keeps priority.
