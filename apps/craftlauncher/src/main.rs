@@ -378,21 +378,32 @@ fn run(args: Args) -> Result<()> {
             .as_ref()
             .filter(|p| self_update::build_version() != p.version)
     {
-        let trust = manager
-            .launcher_update_trust()
-            .ok_or_else(|| fail("No trusted update source is configured."))?;
-        match self_update::start_helper(&manager.root, prepared, &executable, &trust, 30) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                manager.state.failed_launcher_version = Some(prepared.version.clone());
+        match manager.launcher_update_trust() {
+            None => {
                 manager.state.launcher_update = None;
                 manager.record(
                     None,
                     "launcher update",
-                    format!("Update discarded: {error}. Kept the current launcher."),
+                    "Update discarded: No trusted update source is configured. Kept the current launcher.",
                     true,
                 );
                 manager.save()?;
+            }
+            Some(trust) => {
+                match self_update::start_helper(&manager.root, prepared, &executable, &trust, 30) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        manager.state.failed_launcher_version = Some(prepared.version.clone());
+                        manager.state.launcher_update = None;
+                        manager.record(
+                            None,
+                            "launcher update",
+                            format!("Update discarded: {error}. Kept the current launcher."),
+                            true,
+                        );
+                        manager.save()?;
+                    }
+                }
             }
         }
     }

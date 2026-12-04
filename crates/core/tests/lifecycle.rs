@@ -29,6 +29,7 @@ struct Fixture {
 #[derive(Clone)]
 struct LauncherFeed {
     version: String,
+    tag: Option<String>,
     archive: Vec<u8>,
     manifest: Vec<u8>,
     sums: Vec<u8>,
@@ -155,7 +156,10 @@ impl Remote for FakeRemote {
             )
         };
         let release = Release {
-            tag_name: format!("v{}+build.9.1", feed.version),
+            tag_name: feed
+                .tag
+                .clone()
+                .unwrap_or_else(|| format!("v{}+build.9.1", feed.version)),
             name: None,
             body: None,
             published_at: Some("2026-11-11T00:00:00Z".into()),
@@ -936,6 +940,7 @@ fn manual_version_selection_is_pinned_and_favorites_preserve_staged_updates() {
     );
     let mut preferences = manager.preferences("photocraft");
     preferences.favorite = true;
+    preferences.auto_update = false;
     manager.set_preferences("photocraft", preferences).unwrap();
     assert!(manager.state.pending.contains_key("photocraft"));
     running.store(false, Ordering::Relaxed);
@@ -1399,6 +1404,30 @@ fn offline_product_discovery_preserves_previous_results() {
         manager.state.discovery_error.as_deref(),
         Some("offline fixture")
     );
+}
+
+#[test]
+fn worker_refresh_reports_release_failure_after_attempting_launcher_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, fixture, _) = setup(tmp.path());
+    manager.state.settings.auto_launcher_update = true;
+    manager.state.settings.github_update_feed = true;
+    fixture.lock().unwrap().network_bad = true;
+    let worker = Worker::new(manager, PathBuf::from("launcher"));
+    worker.send(Command::Refresh).unwrap();
+    let result = loop {
+        if let Event::Finished(result) = worker
+            .events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker refresh should finish")
+        {
+            break result;
+        }
+    };
+    let error = result.unwrap_err();
+    assert!(error.contains("release checks failed"));
+    assert!(error.contains("Launcher update check failed"));
+    drop(worker);
 }
 
 #[test]
@@ -1979,12 +2008,33 @@ fn launcher_feed(version: &str) -> LauncherFeed {
     let sums = format!("{digest}  {archive_name}\n").into_bytes();
     LauncherFeed {
         version: version.into(),
+        tag: None,
         archive,
         manifest,
         sums,
         bad_checksum: false,
         downloads: 0,
     }
+}
+
+#[test]
+fn github_feed_ignores_build_metadata_when_version_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, fixture, _) = setup(tmp.path());
+    let current = self_update::build_version().to_string();
+    let mut feed = launcher_feed(&current);
+    feed.tag = Some(format!("v{current}+build.42.1"));
+    fixture.lock().unwrap().launcher = Some(feed);
+
+    manager
+        .check_launcher_update(true, &AtomicBool::new(false))
+        .unwrap();
+
+    assert!(manager.state.launcher_update.is_none());
+    assert_eq!(
+        fixture.lock().unwrap().launcher.as_ref().unwrap().downloads,
+        0
+    );
 }
 
 #[test]
@@ -2126,4 +2176,44 @@ fn local_signed_feed_takes_priority_over_github() {
         manager.launcher_update_trust(),
         Some(self_update::UpdateTrust::Signed { .. })
     ));
+}
+
+#[test]
+fn large_library_state_preserves_releases_history_and_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("library");
+    let (mut manager, _, _) = setup(&root);
+
+    manager.state.settings.theme = Theme::Dark;
+    manager.state.activity.push(Activity {
+        app_id: Some("photocraft".into()),
+        action: "open_project".into(),
+        message: "x".repeat(9 * 1024 * 1024),
+        error: false,
+        at: "2026-12-04T00:00:00Z".into(),
+    });
+    let cached_release = release("v7.4.2", 1234);
+    manager.state.releases.insert(
+        "photocraft".into(),
+        ReleaseCache {
+            channel: Channel::Stable,
+            etag: Some("etag-large-state".into()),
+            checked_at: "2026-12-04T00:00:00Z".into(),
+            release: Some(cached_release.clone()),
+            versions: vec![cached_release],
+            error: None,
+        },
+    );
+    manager.save().unwrap();
+    drop(manager);
+
+    let (reopened, _, _) = setup(&root);
+    assert_eq!(reopened.state.settings.theme, Theme::Dark);
+    assert_eq!(reopened.state.activity.len(), 1);
+    assert_eq!(reopened.state.activity[0].action, "open_project");
+    assert_eq!(reopened.state.activity[0].message.len(), 9 * 1024 * 1024);
+    let cache = &reopened.state.releases["photocraft"];
+    assert_eq!(cache.etag.as_deref(), Some("etag-large-state"));
+    assert_eq!(cache.release.as_ref().unwrap().tag_name, "v7.4.2");
+    assert_eq!(cache.versions[0].tag_name, "v7.4.2");
 }

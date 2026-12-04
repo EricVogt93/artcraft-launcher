@@ -376,22 +376,7 @@ impl Launcher {
         let Some(prepared) = self.snapshot.state.launcher_update.as_ref() else {
             return;
         };
-        let trust = self
-            .snapshot
-            .state
-            .settings
-            .update_public_key
-            .as_ref()
-            .map(|key| self_update::UpdateTrust::Signed {
-                public_key: key.clone(),
-            })
-            .or_else(|| {
-                self.snapshot
-                    .state
-                    .settings
-                    .github_update_feed
-                    .then_some(self_update::UpdateTrust::Github)
-            });
+        let trust = self.snapshot.state.settings.launcher_update_trust();
         let Some(trust) = trust else {
             self.toast = Some((
                 "No trusted update source is configured.".into(),

@@ -103,6 +103,52 @@ fn signatures_bind_manifest_platform_paths_and_version() {
     );
 }
 #[test]
+fn changing_launcher_source_persists_discard_of_the_prepared_update() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("library");
+    let (feed, key, _) = fixture(tmp.path(), b"payload", "99.0.0");
+    let mut manager = Manager::open(root.clone()).unwrap();
+    let launcher = std::env::current_exe().unwrap();
+    let mut settings = manager.state.settings.clone();
+    settings.update_feed = Some(feed);
+    settings.update_public_key = Some(key);
+    manager.configure(settings.clone(), &launcher).unwrap();
+    manager
+        .check_launcher_update(true, &AtomicBool::new(false))
+        .unwrap();
+    let prepared = root.join(&manager.state.launcher_update.as_ref().unwrap().directory);
+    assert!(prepared.is_dir());
+
+    // A settings change that leaves the effective source in place keeps the update.
+    settings.github_update_feed = false;
+    manager.configure(settings.clone(), &launcher).unwrap();
+    assert!(manager.state.launcher_update.is_some());
+
+    settings.update_feed = None;
+    manager.configure(settings, &launcher).unwrap();
+    assert!(manager.launcher_update_trust().is_none());
+    assert!(manager.state.launcher_update.is_none());
+    assert!(!prepared.exists());
+    drop(manager);
+    assert!(Manager::open(root).unwrap().state.launcher_update.is_none());
+}
+
+#[test]
+fn opening_a_library_removes_only_legacy_launcher_download_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("launcher");
+    fs::create_dir(&directory).unwrap();
+    let obsolete = directory.join(format!(".update-download-{}.part", uuid::Uuid::new_v4()));
+    let unrelated = directory.join(".update-download-not-a-uuid.part");
+    fs::write(&obsolete, b"old download").unwrap();
+    fs::write(&unrelated, b"keep").unwrap();
+
+    let _manager = Manager::open(tmp.path().into()).unwrap();
+    assert!(!obsolete.exists());
+    assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+}
+
+#[test]
 fn archive_corruption_and_cancel_do_not_change_the_active_version() {
     let tmp = tempfile::tempdir().unwrap();
     let (feed, key, _) = fixture(tmp.path(), b"payload", "1.1.0");
