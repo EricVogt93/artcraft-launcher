@@ -58,6 +58,12 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.rust }} -- -D warnings
       - run: cargo test --locked --workspace --target ${{ matrix.rust }}
       - run: cargo build --locked --release --bins --target ${{ matrix.rust }}
+      - name: Read workspace version
+        id: version
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "craftlauncher"))')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Native first-frame and persisted-state smoke (Linux)
         if: runner.os == 'Linux'
         run: dbus-run-session -- xvfb-run -a python3 scripts/native_smoke.py --binary target/${{ matrix.rust }}/release/craftlauncher
@@ -72,7 +78,7 @@ jobs:
         run: python scripts/qualify_updates.py --target ${{ matrix.rust }}
       - name: Package Linux and Windows distributions
         if: runner.os != 'macOS'
-        run: python scripts/package.py --binaries target/${{ matrix.rust }}/release --output .tmp/packages --version 0.3.0 --target ${{ matrix.platform }} --native-installer
+        run: python scripts/package.py --binaries target/${{ matrix.rust }}/release --output .tmp/packages --version ${{ steps.version.outputs.version }} --target ${{ matrix.platform }} --native-installer
       - name: Verify Linux package installation
         if: runner.os == 'Linux'
         run: |
@@ -108,8 +114,8 @@ jobs:
             lipo -create target/aarch64-apple-darwin/release/$binary target/x86_64-apple-darwin/release/$binary -output .tmp/universal/$binary
             lipo .tmp/universal/$binary -verify_arch x86_64 arm64
           done
-          python3 scripts/package.py --binaries .tmp/universal --output .tmp/packages --version 0.3.0 --target macos-universal --native-installer
-          tar -xzf .tmp/packages/craftlauncher-0.3.0-macos-universal.tar.gz -C .tmp/universal
+          python3 scripts/package.py --binaries .tmp/universal --output .tmp/packages --version ${{ steps.version.outputs.version }} --target macos-universal --native-installer
+          tar -xzf .tmp/packages/craftlauncher-${{ steps.version.outputs.version }}-macos-universal.tar.gz -C .tmp/universal
           python3 scripts/native_smoke.py --binary .tmp/universal/CraftLauncher.app/Contents/MacOS/craftlauncher
       - uses: actions/upload-artifact@v4
         if: matrix.platform != 'macos-x86_64'
@@ -136,7 +142,8 @@ jobs:
             sleep 2
             dbus-run-session -- env DISPLAY=:99 python3.11 scripts/native_smoke.py --binary target/release/craftlauncher
             dbus-run-session -- env DISPLAY=:99 python3.11 scripts/qualify_updates.py
-            python3.11 scripts/package.py --binaries target/release --output .tmp/packages --version 0.3.0 --target freebsd-x86_64
+            version=$(cargo metadata --locked --no-deps --format-version 1 | python3.11 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "craftlauncher"))')
+            python3.11 scripts/package.py --binaries target/release --output .tmp/packages --version "$version" --target freebsd-x86_64
       - uses: actions/upload-artifact@v4
         with:
           name: craftlauncher-freebsd-x86_64
