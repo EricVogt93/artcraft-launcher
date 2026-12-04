@@ -52,6 +52,24 @@ impl Default for Settings {
         }
     }
 }
+impl Settings {
+    pub(crate) fn signed_update_feed(&self) -> Option<(&std::path::Path, &str)> {
+        self.update_feed
+            .as_deref()
+            .zip(self.update_public_key.as_deref())
+    }
+
+    pub fn launcher_update_trust(&self) -> Option<crate::self_update::UpdateTrust> {
+        if let Some((_, key)) = self.signed_update_feed() {
+            Some(crate::self_update::UpdateTrust::Signed {
+                public_key: key.to_owned(),
+            })
+        } else {
+            self.github_update_feed
+                .then_some(crate::self_update::UpdateTrust::Github)
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
@@ -250,7 +268,7 @@ pub fn version_number(tag: &str) -> Option<semver::Version> {
 }
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     match (version_number(candidate), version_number(current)) {
-        (Some(new), Some(old)) => new > old,
+        (Some(new), Some(old)) => new.cmp_precedence(&old).is_gt(),
         _ => false,
     }
 }
@@ -313,6 +331,8 @@ mod tests {
         assert!(is_newer("v1.0.0", "v1.0.0-rc.1"));
         assert!(!is_newer("v1.0.0-rc.1", "v1.0.0"));
         assert!(!is_newer("v1.0.0", "1.0.0"));
+        assert!(!is_newer("v1.0.0+build.42.1", "1.0.0"));
+        assert!(is_newer("v1.0.1+build.42.1", "1.0.0"));
         assert!(!is_newer("v0.9.0", "v0.41.0"));
         for tag in ["latest", "", "v1.0", "v1.2.3/../../other"] {
             assert!(version_number(tag).is_none(), "accepted {tag}");
