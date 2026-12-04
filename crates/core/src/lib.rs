@@ -38,8 +38,25 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Json(#[from] serde_json::Error),
-    #[error("{0}")]
+    #[error("{}", network_error_message(.0))]
     Network(#[from] reqwest::Error),
+}
+
+fn network_error_message(error: &reqwest::Error) -> String {
+    let request_url = error.url().map(ToString::to_string);
+    let mut messages = Vec::new();
+    let mut source = Some(error as &(dyn std::error::Error + 'static));
+    while let Some(cause) = source {
+        let mut message = cause.to_string();
+        if let Some(url) = &request_url {
+            message = message.replace(url, "[request URL redacted]");
+        }
+        if messages.last() != Some(&message) {
+            messages.push(message);
+        }
+        source = cause.source();
+    }
+    messages.join(": ")
 }
 impl Error {
     pub fn is_cancelled(&self) -> bool {
